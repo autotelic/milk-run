@@ -102,6 +102,58 @@ Use a Go model served on `/chat/completions` (e.g. `kimi-k2.7-code`, `deepseek-v
 
 A literal `COPILOT_PROVIDER_BASE_URL` also steers threat-detection at that host. Recompile after changing frontmatter (`gh aw compile …`).
 
+## Optional: batch harvest (cheap triage before the agent)
+
+A milk run decides *what* to do and *does* it. The doing needs an agent loop (tools, a draft PR); the deciding is usually many independent one-shot prompts — which is exactly what the [OpenCode Batch API](https://opencode.ai/docs/console/api/batches/) sells at a discount.
+
+**Batches cannot replace the engine.** They are stateless, one request per item, no tool execution and no webhooks. Pointing `COPILOT_PROVIDER_BASE_URL` at them does not work either: the engine speaks `/chat/completions`, not `/inference/v1/batches`. So keep the gh-aw wrapper untouched and put a batch *in front of* it:
+
+```
+08:00  batch-harvest.yml   one prompt per candidate -> POST /inference/v1/batches
+       (waits, max 2h)     -> ranked brief.md + shortlist.json
+       publishes           -> issue labeled `milk-run-brief`
+09:00  milk-run-<agent>    reads the newest brief, picks the top row,
+       (unchanged gh-aw)   makes one small change -> draft PR
+```
+
+The agent is unchanged. Its prompt just says "read the `milk-run-brief` issue, take the top row, `noop` if the brief is stale". See `examples/harvest-caller.yml` and `examples/brief-consumer.md`.
+
+```yaml
+jobs:
+  harvest:
+    uses: autotelic/milk-run/.github/workflows/batch-harvest.yml@v0.1.0
+    secrets: { OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }} }
+    with:
+      agent-name: doc-gaps
+      source: files          # files | issues
+      glob: '\.(ts|tsx)$'
+      limit: 25
+      model: claude-haiku-5-5
+      max-tokens: 400
+      instructions: |
+        Reply with "SCORE: <0-3>" on the first line, then one sentence and CHANGE: ...
+```
+
+Cost and safety notes that matter:
+
+| Concern | Reality |
+|---|---|
+| Discount | 50% off Claude/GPT/Gemini, 80% Grok. **Free and Go models cannot be batched** — this needs a paid workspace key, not `OPENCODE_GO_API_KEY`. |
+| Balance hold | Estimated cost is held at submit. A request without an output cap reserves 8,192 tokens; `build-batch.sh` refuses those. |
+| Limits | 50,000 requests and 64 MiB per batch, **10 open batches per workspace**, 24h window (`expired`). |
+| Latency | Minutes for most models, an hour or more for Grok. No webhooks — the workflow polls. On timeout it exits 4 with the batch id; re-run with `batch-id` to resume without resubmitting. |
+| Retention | The provider keeps requests and results ~29–30 days, never zero-retention. Don't batch secrets, `.env`, or anything you would not paste publicly. |
+| Blast radius | A batch that would fail as a whole is refused with `400`. One bad request does not poison the others; failed rows are listed separately and excluded from the shortlist. |
+
+### Smoke it locally (no key, no spend)
+
+```bash
+./scripts/smoke.sh          # mock Batches API: submit -> poll -> paged results -> brief
+REAL=1 ./scripts/smoke.sh   # same path against opencode.ai (needs OPENCODE_API_KEY)
+```
+
+The mock covers the parts that actually bite: `409` until results exist, cursor paging, a failed row, the >timeout resume path, and `cancelled` vs `completed`.
+
 ## What the wrapper enforces
 
 | Concern | Behavior |

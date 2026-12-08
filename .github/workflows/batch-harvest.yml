@@ -1,0 +1,259 @@
+name: milk-run batch harvest
+
+# Reusable workflow: the cheap half of a milk run.
+#
+# It fans one stateless prompt out per candidate item through the OpenCode
+# Batch API (50% off Claude/GPT/Gemini), waits for the batch to end, and
+# publishes a *ranked brief* — then a normal milk-run agent (gh-aw + Copilot,
+# unchanged) reads the brief and does the one small task. Batches cannot run an
+# agent loop: no tool execution, no webhooks, one request per item.
+#
+# Caller:
+#   on:
+#     schedule: [{ cron: "0 8 * * *" }]
+#     workflow_dispatch:
+#   permissions:
+#     contents: read
+#     issues: write
+#   jobs:
+#     harvest:
+#       uses: autotelic/milk-run/.github/workflows/batch-harvest.yml@v0.1.0
+#       secrets: { OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }} }
+#       with:
+#         agent-name: openapi-drift
+#         source: files
+#         limit: 20
+#         instructions: |
+#           Score how suitable this file is for one small documentation fix.
+#           Reply with "SCORE: <0-3>" on the first line, then one sentence why.
+#
+# The batch id is an output. If the wait times out (Grok batches can exceed an
+# hour), re-run with `batch-id` to resume — nothing is submitted twice.
+
+on:
+  workflow_call:
+    inputs:
+      agent-name:
+        description: Short id used in the brief issue title/labels
+        required: true
+        type: string
+      instructions:
+        description: 'System prompt. Ask for "SCORE: <0-3>" on the first line.'
+        required: true
+        type: string
+      source:
+        description: Where candidates come from
+        required: false
+        type: string
+        default: files
+      glob:
+        description: File filter when source=files
+        required: false
+        type: string
+        default: '\.(ts|tsx|js|jsx|py|go|rb|rs|java|kt)$'
+      limit:
+        description: Max items (each one is a paid request)
+        required: false
+        type: number
+        default: 20
+      model:
+        description: 'Paid model with a batch price (free/Go models cannot batch)'
+        required: false
+        type: string
+        default: claude-haiku-5-5
+      endpoint:
+        description: /v1/messages, /v1/chat/completions or /v1/responses
+        required: false
+        type: string
+        default: /v1/messages
+      max-tokens:
+        description: Output cap per request (also caps the balance hold)
+        required: false
+        type: number
+        default: 512
+      poll-timeout-seconds:
+        description: Give up waiting after this long (0 = never)
+        required: false
+        type: number
+        default: 1800
+      brief-issue:
+        description: Publish the ranked brief as an issue for the agent to read
+        required: false
+        type: boolean
+        default: true
+      toolkit-ref:
+        description: Pin milk-run's scripts to a tag or SHA
+        required: false
+        type: string
+        default: main
+      batch-id:
+        description: Resume an existing batch instead of submitting a new one
+        required: false
+        type: string
+        default: ''
+    secrets:
+      OPENCODE_API_KEY:
+        description: Paid OpenCode workspace key (personal or service account)
+        required: true
+    outputs:
+      batch-id:
+        description: The batch to resume if the wait timed out
+        value: ${{ jobs.harvest.outputs.batch-id }}
+      status:
+        description: Final batch status
+        value: ${{ jobs.harvest.outputs.status }}
+      brief:
+        description: Path (within the workspace) of the generated brief
+        value: ${{ jobs.harvest.outputs.brief }}
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      batch-id: ${{ steps.submit.outputs.batch-id }}
+      status: ${{ steps.wait.outputs.status }}
+      brief: ${{ steps.brief.outputs.path }}
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout milk-run toolkit
+        uses: actions/checkout@v4
+        with:
+          repository: autotelic/milk-run
+          ref: ${{ inputs.toolkit-ref }}
+          path: toolkit
+
+      # Items and batch.json are rebuilt on every run, including resumes:
+      # custom_ids are stable (index+basename, issue number), so a resumed
+      # batch still maps its results back onto the same candidates.
+      - name: Build item list
+        id: items
+        working-directory: repo
+        env:
+          SOURCE: ${{ inputs.source }}
+          GLOB: ${{ inputs.glob }}
+          LIMIT: ${{ inputs.limit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/toolkit/scripts/build-items.sh" \
+            --source "$SOURCE" --glob "$GLOB" --limit "$LIMIT" > "$RUNNER_TEMP/items.json"
+          jq -r '"count=\(length)"' "$RUNNER_TEMP/items.json"
+          echo "path=$RUNNER_TEMP/items.json" >> "$GITHUB_OUTPUT"
+
+      - name: Build batch
+        id: build
+        env:
+          INSTRUCTIONS: ${{ inputs.instructions }}
+          MODEL: ${{ inputs.model }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          MAX_TOKENS: ${{ inputs.max-tokens }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$INSTRUCTIONS" > "$RUNNER_TEMP/instructions.md"
+          "$GITHUB_WORKSPACE/toolkit/scripts/build-batch.sh" \
+            --items "$RUNNER_TEMP/items.json" \
+            --model "$MODEL" --endpoint "$ENDPOINT" \
+            --max-tokens "$MAX_TOKENS" \
+            --instructions-file "$RUNNER_TEMP/instructions.md" > "$RUNNER_TEMP/batch.json"
+          echo "path=$RUNNER_TEMP/batch.json" >> "$GITHUB_OUTPUT"
+
+      - name: Submit batch
+        id: submit
+        if: inputs.batch-id == ''
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          id="$("$GITHUB_WORKSPACE/toolkit/scripts/opencode-batch.sh" submit --file "$RUNNER_TEMP/batch.json")"
+          echo "batch-id=$id" >> "$GITHUB_OUTPUT"
+          echo "Submitted \`$id\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Adopt resumed batch
+        id: resume
+        if: inputs.batch-id != ''
+        run: echo "batch-id=${{ inputs.batch-id }}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the batch
+        id: wait
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          POLL_TIMEOUT: ${{ inputs.poll-timeout-seconds }}
+          BATCH_ID: ${{ steps.submit.outputs.batch-id || steps.resume.outputs.batch-id }}
+        run: |
+          set -uo pipefail
+          "$GITHUB_WORKSPACE/toolkit/scripts/opencode-batch.sh" \
+            wait "$BATCH_ID" > "$RUNNER_TEMP/final.json"
+          code=$?
+          if [ "$code" -eq 0 ]; then
+            echo "status=$(jq -r .status "$RUNNER_TEMP/final.json")" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$code" -eq 4 ]; then
+            echo "::error::Batch $BATCH_ID still open. Re-run this workflow with batch-id=$BATCH_ID to resume."
+            echo "**Batch still open:** \`$BATCH_ID\` — re-run with \`batch-id=$BATCH_ID\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "::error::Batch $BATCH_ID ended with a non-completed status (exit $code)."
+          cat "$RUNNER_TEMP/final.json" || true
+          exit 1
+
+      - name: Read results
+        id: results
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          BATCH_ID: ${{ steps.submit.outputs.batch-id || steps.resume.outputs.batch-id }}
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/toolkit/scripts/opencode-batch.sh" results "$BATCH_ID" > "$RUNNER_TEMP/results.json"
+          jq -r '"rows=\(length) failures=\([.[]|select(.error!=null)]|length)"' "$RUNNER_TEMP/results.json"
+
+      - name: Write brief and shortlist
+        id: brief
+        env:
+          AGENT: ${{ inputs.agent-name }}
+          TOP: 10
+        run: |
+          set -euo pipefail
+          TITLE="Batch brief — $AGENT ($(date -u +%F))"
+          "$GITHUB_WORKSPACE/toolkit/scripts/batch-brief.sh" \
+            --batch "$RUNNER_TEMP/batch.json" --results "$RUNNER_TEMP/results.json" \
+            --top "$TOP" --title "$TITLE" \
+            --out "$RUNNER_TEMP/brief.md" --shortlist "$RUNNER_TEMP/shortlist.json" > /dev/null
+          cat "$RUNNER_TEMP/brief.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "path=$RUNNER_TEMP/brief.md" >> "$GITHUB_OUTPUT"
+
+      - name: Publish brief as an issue
+        if: inputs.brief-issue && steps.brief.outputs.path != ''
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT: ${{ inputs.agent-name }}
+        run: |
+          set -euo pipefail
+          gh label create milk-run-brief --color 0e8a16 \
+            --description "Batch harvest brief for a milk-run agent" 2>/dev/null || true
+          gh issue create \
+            --title "[milk-run/$AGENT] batch brief $(date -u +%F)" \
+            --label milk-run-brief \
+            --body-file "$RUNNER_TEMP/brief.md"
+
+      - name: Upload batch artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: milk-run-batch-${{ inputs.agent-name }}
+          path: |
+            ${{ runner.temp }}/batch.json
+            ${{ runner.temp }}/results.json
+            ${{ runner.temp }}/brief.md
+            ${{ runner.temp }}/shortlist.json
+          if-no-files-found: ignore

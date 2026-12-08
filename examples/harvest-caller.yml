@@ -1,0 +1,47 @@
+# Example: schedule the batch harvest, then let the agent do one task.
+#
+# Copy to .github/workflows/ and adjust. Requires a paid OpenCode key
+# (repo/org secret OPENCODE_API_KEY). Free and Go models cannot be batched.
+
+name: milk-run harvest (example)
+
+on:
+  schedule:
+    - cron: "0 8 * * *" # harvest at 08:00
+  workflow_dispatch:
+    inputs:
+      batch-id:
+        description: Resume an existing batch instead of submitting a new one
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  harvest:
+    uses: autotelic/milk-run/.github/workflows/batch-harvest.yml@v0.1.0
+    secrets:
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+    with:
+      agent-name: doc-gaps
+      source: files
+      glob: '\.(ts|tsx)$'
+      limit: 25
+      model: claude-haiku-5-5
+      max-tokens: 400
+      poll-timeout-seconds: 1800
+      batch-id: ${{ inputs.batch-id || '' }}
+      instructions: |
+        You triage source files for a "milk run": at most one small, safe
+        pull request per day, made by another agent.
+
+        Look at this file and decide whether there is ONE self-contained,
+        low-risk improvement (a doc comment, a typo, a dead import, a stale
+        TODO) that a careful engineer could land in under 20 lines.
+
+        Reply exactly:
+        SCORE: <0-3>      0 = leave it, 3 = ideal milk run
+        WHY: <one sentence>
+        CHANGE: <the single concrete change, or "none">
